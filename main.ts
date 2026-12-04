@@ -1,10 +1,17 @@
+// A nonogram solver: line solving by dynamic programming over block placements, propagation to a fixpoint,
+// then depth-first search that branches on the line with the fewest candidate arrangements. The run is
+// deterministic: every instance gets a fixed node budget by size, and nothing reads the clock.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
 type Clue = number[];
+
+const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+const UNKNOWN = 0;
+const FILLED = 1;
+const EMPTY = 2;
 
 interface Puzzle {
   width: number;
@@ -13,427 +20,376 @@ interface Puzzle {
   cols: Clue[];
 }
 
-interface LineState {
-  filled: bigint;
-  empty: bigint;
+function parseClue(text: string): Clue {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return [];
+  const parts = trimmed.split(/\s+/).map(Number);
+  if (parts.length === 1 && parts[0] === 0) return [];
+  return parts;
 }
 
-function readPuzzle(text: string): Puzzle {
-  const lines = text.trim().split('\n');
-  const [width, height] = lines[0]!.split(' ').map(Number);
-  const parseClue = (l: string): number[] => (l.trim() === '0' ? [] : l.trim().split(' ').map(Number));
-  return {
-    width,
-    height,
-    rows: lines.slice(1, 1 + height).map(parseClue),
-    cols: lines.slice(1 + height, 1 + height + width).map(parseClue),
+function parsePuzzle(text: string): Puzzle {
+  const lines = text.split('\n');
+  const header = lines[0].trim().split(/\s+/).map(Number);
+  const width = header[0];
+  const height = header[1];
+  const rows: Clue[] = [];
+  for (let r = 0; r < height; r += 1) rows.push(parseClue(lines[1 + r] ?? ''));
+  const cols: Clue[] = [];
+  for (let c = 0; c < width; c += 1) cols.push(parseClue(lines[1 + height + c] ?? ''));
+  return { width, height, rows, cols };
+}
+
+interface LineContext {
+  n: number;
+  m: number;
+  stride: number;
+  /** can[k * stride + p]: blocks k..m-1 fit into cells p..n-1. */
+  can: Uint8Array;
+  cells: Int8Array;
+}
+
+function buildContext(clue: Clue, n: number, cells: Int8Array): LineContext {
+  const m = clue.length;
+  const stride = n + 2;
+  const can = new Uint8Array((m + 1) * stride);
+  const fillAt = new Int32Array(n + 1);
+  const emptyAt = new Int32Array(n + 1);
+  for (let i = 0; i < n; i += 1) {
+    fillAt[i + 1] = fillAt[i] + (cells[i] === FILLED ? 1 : 0);
+    emptyAt[i + 1] = emptyAt[i] + (cells[i] === EMPTY ? 1 : 0);
+  }
+  const gapClear = (from: number, to: number): boolean => from >= to || fillAt[to] - fillAt[from] === 0;
+  const blockClear = (from: number, to: number): boolean => from >= to || emptyAt[to] - emptyAt[from] === 0;
+
+  for (let p = n; p >= 0; p -= 1) can[m * stride + p] = gapClear(p, n) ? 1 : 0;
+  for (let k = m - 1; k >= 0; k -= 1) {
+    const len = clue[k];
+    for (let p = n; p >= 0; p -= 1) {
+      const startHere =
+        p + len <= n &&
+        blockClear(p, p + len) &&
+        !(p + len < n && cells[p + len] === FILLED) &&
+        can[(k + 1) * stride + (p + len >= n ? n : p + len + 1)] === 1;
+      const skipHere = p < n && cells[p] !== FILLED && can[k * stride + (p + 1)] === 1;
+      can[k * stride + p] = startHere || skipHere ? 1 : 0;
+    }
+  }
+  return { n, m, stride, can, cells };
+}
+
+function fitsStrongAt(ctx: LineContext, clue: Clue, k: number, s: number): boolean {
+  const { n, cells, stride, can } = ctx;
+  const len = clue[k];
+  if (s + len > n) return false;
+  for (let i = s; i < s + len; i += 1) if (cells[i] === EMPTY) return false;
+  if (s + len < n && cells[s + len] === FILLED) return false;
+  const next = s + len >= n ? n : s + len + 1;
+  return can[(k + 1) * stride + next] === 1;
+}
+
+interface Forcing {
+  valid: boolean;
+  filled: Uint8Array;
+  empty: Uint8Array;
+  count: number;
+}
+
+/** Which cells every arrangement of the clue fills, and which none fills. */
+function forceLine(clue: Clue, n: number, cells: Int8Array): Forcing {
+  const filled = new Uint8Array(n);
+  const empty = new Uint8Array(n);
+  const ctx = buildContext(clue, n, cells);
+  const { m, stride, can } = ctx;
+  if (can[0] !== 1) return { valid: false, filled, empty, count: 0 };
+  if (m === 0) {
+    empty.fill(1, 0, n);
+    return { valid: true, filled, empty, count: 1 };
+  }
+
+  // fwd[k][p]: the first k blocks can be placed so that the next free cell is p.
+  const fwd = new Uint8Array((m + 1) * stride);
+  for (let p = 0; p <= n; p += 1) {
+    if (p > 0 && cells[p - 1] === FILLED) break;
+    fwd[p] = 1;
+  }
+  for (let k = 0; k < m; k += 1) {
+    const len = clue[k];
+    for (let p = 0; p <= n; p += 1) {
+      if (fwd[k * stride + p] !== 1) continue;
+      for (let s = p; s + len <= n; s += 1) {
+        if (s > p && cells[s - 1] === FILLED) break; // the gap before s must be emptiable
+        if (!fitsStrongAt(ctx, clue, k, s)) continue;
+        fwd[(k + 1) * stride + (s + len >= n ? n : s + len + 1)] = 1;
+      }
+    }
+  }
+
+  // Walk every (block, start) pair that lies on a complete arrangement and union what it forces.
+  for (let k = 0; k < m; k += 1) {
+    for (let p = 0; p <= n; p += 1) {
+      if (fwd[k * stride + p] !== 1) continue;
+      for (let s = p; s + clue[k] <= n; s += 1) {
+        if (s > p && cells[s - 1] === FILLED) break;
+        if (!fitsStrongAt(ctx, clue, k, s)) continue;
+        for (let i = p; i < s; i += 1) empty[i] = 1;
+        for (let i = s; i < s + clue[k]; i += 1) filled[i] = 1;
+        const tailFrom = s + clue[k];
+        if (k === m - 1) for (let i = tailFrom; i < n; i += 1) empty[i] = 1;
+        else if (tailFrom < n) empty[tailFrom] = 1;
+      }
+    }
+  }
+
+  const forcedFilled = new Uint8Array(n);
+  const forcedEmpty = new Uint8Array(n);
+  for (let i = 0; i < n; i += 1) {
+    if (empty[i] === 0) forcedFilled[i] = 1;
+    else if (filled[i] === 0) forcedEmpty[i] = 1;
+  }
+  return { valid: true, filled: forcedFilled, empty: forcedEmpty, count: countArrangements(ctx, clue) };
+}
+
+/** Number of complete arrangements, capped at 3 so the search only asks "one, two, or more". */
+function countArrangements(ctx: LineContext, clue: Clue): number {
+  const { n, m, stride, can, cells } = ctx;
+  const cap = 64;
+  const count = new Uint8Array((m + 1) * stride);
+  for (let p = 0; p <= n; p += 1) count[m * stride + p] = can[m * stride + p] === 1 ? 1 : 0;
+  for (let k = m - 1; k >= 0; k -= 1) {
+    const len = clue[k];
+    for (let p = 0; p <= n; p += 1) {
+      if (can[k * stride + p] !== 1) { count[k * stride + p] = 0; continue; }
+      let total = 0;
+      for (let s = p; s + len <= n; s += 1) {
+        if (s > p && cells[s - 1] === FILLED) break;
+        if (!fitsStrongAt(ctx, clue, k, s)) continue;
+        const next = s + len >= n ? n : s + len + 1;
+        total += count[(k + 1) * stride + next];
+        if (total >= cap) { total = cap; break; }
+      }
+      count[k * stride + p] = total;
+    }
+  }
+  return Math.max(1, count[0]);
+}
+
+/** Up to `limit` complete arrangements of the line, each as cells (1 filled, 0 empty). */
+function enumerateLine(clue: Clue, n: number, cells: Int8Array, limit: number): Uint8Array[] {
+  const ctx = buildContext(clue, n, cells);
+  const { m } = ctx;
+  const out: Uint8Array[] = [];
+  const grid = new Uint8Array(n);
+  const rec = (k: number, p: number): void => {
+    if (out.length >= limit) return;
+    if (k === m) {
+      let ok = true;
+      for (let i = p; i < n; i += 1) if (cells[i] === FILLED) { ok = false; break; }
+      if (ok) out.push(Uint8Array.from(grid));
+      return;
+    }
+    const len = clue[k];
+    for (let s = p; s + len <= n; s += 1) {
+      if (s > p && cells[s - 1] === FILLED) break;
+      if (!fitsStrongAt(ctx, clue, k, s)) continue;
+      for (let i = s; i < s + len; i += 1) grid[i] = 1;
+      rec(k + 1, s + len >= n ? n : s + len + 1);
+      for (let i = s; i < s + len; i += 1) grid[i] = 0;
+      if (out.length >= limit) return;
+    }
   };
+  rec(0, 0);
+  return out;
 }
 
-function clueKey(clue: Clue): string {
-  return clue.join(',');
-}
+class Solver {
+  puzzle: Puzzle;
+  grid: Int8Array;
+  nodes = 0;
+  nodeCap: number;
 
-class LineSolver {
-  private cache = new Map<string, { forcedFilled: bigint; forcedEmpty: bigint }>();
-
-  solve(clue: Clue, len: number, state: LineState): { forcedFilled: bigint; forcedEmpty: bigint } {
-    const key = `${clueKey(clue)}|${state.filled.toString(16)}|${state.empty.toString(16)}|${len}`;
-    const cached = this.cache.get(key);
-    if (cached) return cached;
-
-    const n = clue.length;
-    if (n === 0) {
-      const forcedEmpty = ~state.filled & ((1n << BigInt(len)) - 1n);
-      const result = { forcedFilled: 0n, forcedEmpty };
-      this.cache.set(key, result);
-      return result;
-    }
-
-    // can[i][j] = can we place first j blocks in first i cells
-    // i is position after last cell, ranges 0..len+1 (for gap after last block)
-    const can = new Array(len + 2).fill(null).map(() => new Array(n + 1).fill(false));
-    can[0][0] = true;
-
-    for (let i = 0; i <= len; i++) {
-      for (let j = 0; j <= n; j++) {
-        if (!can[i][j]) continue;
-        if (j === n) {
-          // No more blocks, rest must be empty
-          if (i < len && !this.isForcedFilled(state, i)) {
-            can[i + 1][j] = true;
-          }
-        } else if (i < len) {
-          // Option 1: leave cell i empty
-          if (!this.isForcedFilled(state, i)) {
-            can[i + 1][j] = true;
-          }
-          // Option 2: place block j starting at i
-          const blockLen = clue[j]!;
-          if (i + blockLen <= len) {
-            let fits = true;
-            for (let k = 0; k < blockLen; k++) {
-              if (this.isForcedEmpty(state, i + k)) {
-                fits = false;
-                break;
-              }
-            }
-            if (fits) {
-              const afterBlock = i + blockLen;
-              const nextEmpty = afterBlock === len || !this.isForcedFilled(state, afterBlock);
-              if (nextEmpty) {
-                const nextIdx = afterBlock + (j === n - 1 ? 0 : 1);
-                if (nextIdx <= len + 1) can[nextIdx][j + 1] = true;
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // Check if any solution exists
-    let hasSolution = false;
-    for (let i = 0; i <= len + 1; i++) {
-      if (can[i][n]) { hasSolution = true; break; }
-    }
-    if (!hasSolution) {
-      const result = { forcedFilled: 0n, forcedEmpty: 0n };
-      this.cache.set(key, result);
-      return result;
-    }
-
-    // Backward DP: can_rev[i][j] = can we place blocks j..n-1 starting at or after position i
-    const canRev = new Array(len + 2).fill(null).map(() => new Array(n + 1).fill(false));
-    canRev[len][n] = true;
-
-    for (let i = len; i >= 0; i--) {
-      for (let j = n; j >= 0; j--) {
-        if (j === n) {
-          canRev[i][j] = (i === len) || (i < len && !this.isForcedFilled(state, i) && canRev[i + 1][j]);
-        } else if (i >= len) {
-          canRev[i][j] = false;
-        } else {
-          const skip = !this.isForcedFilled(state, i) && canRev[i + 1][j];
-          
-          const blockLen = clue[j]!;
-          let place = false;
-          if (i + blockLen <= len) {
-            let fits = true;
-            for (let k = 0; k < blockLen; k++) {
-              if (this.isForcedEmpty(state, i + k)) { fits = false; break; }
-            }
-            if (fits) {
-              const afterBlock = i + blockLen;
-              const nextEmpty = afterBlock === len || !this.isForcedFilled(state, afterBlock);
-              if (nextEmpty) {
-                const nextIdx = afterBlock + (j === n - 1 ? 0 : 1);
-                if (nextIdx <= len + 1) place = canRev[nextIdx][j + 1];
-              }
-            }
-          }
-          canRev[i][j] = skip || place;
-        }
-      }
-    }
-
-    let forcedFilled = 0n;
-    let forcedEmpty = 0n;
-
-    for (let pos = 0; pos < len; pos++) {
-      // Can be empty?
-      let canBeEmpty = false;
-      for (let j = 0; j <= n; j++) {
-        if (can[pos][j] && canRev[pos + 1][j] && !this.isForcedFilled(state, pos)) {
-          canBeEmpty = true; break;
-        }
-      }
-      if (!canBeEmpty) {
-        for (let j = 1; j <= n; j++) {
-          const blockLen = clue[j - 1]!;
-          const start = pos - blockLen;
-          if (start < 0) continue;
-          if (!can[start][j - 1]) continue;
-          let fits = true;
-          for (let k = 0; k < blockLen; k++) {
-            if (this.isForcedEmpty(state, start + k)) { fits = false; break; }
-          }
-          if (!fits) continue;
-          const afterBlock = start + blockLen;
-          if (afterBlock === pos) {
-            const nextIdx = afterBlock + (j === n ? 0 : 1);
-            if (canRev[nextIdx][j]) { canBeEmpty = true; break; }
-          }
-        }
-      }
-
-      // Can be filled?
-      let canBeFilled = false;
-      for (let j = 0; j < n; j++) {
-        const blockLen = clue[j]!;
-        const startMin = Math.max(0, pos - blockLen + 1);
-        const startMax = Math.min(pos, len - blockLen);
-        for (let start = startMin; start <= startMax; start++) {
-          if (!can[start][j]) continue;
-          let fits = true;
-          for (let k = 0; k < blockLen; k++) {
-            if (this.isForcedEmpty(state, start + k)) { fits = false; break; }
-          }
-          if (!fits) continue;
-          const afterBlock = start + blockLen;
-          const nextEmpty = afterBlock === len || !this.isForcedFilled(state, afterBlock);
-          if (!nextEmpty) continue;
-          const nextIdx = afterBlock + (j === n - 1 ? 0 : 1);
-          if (canRev[nextIdx][j + 1]) { canBeFilled = true; break; }
-        }
-        if (canBeFilled) break;
-      }
-
-      const bit = 1n << BigInt(pos);
-      if (canBeFilled && !canBeEmpty) forcedFilled |= bit;
-      else if (!canBeFilled && canBeEmpty) forcedEmpty |= bit;
-    }
-
-    forcedFilled &= ~state.filled;
-    forcedEmpty &= ~state.empty;
-
-    const result = { forcedFilled, forcedEmpty };
-    this.cache.set(key, result);
-    return result;
+  constructor(puzzle: Puzzle, nodeCap: number) {
+    this.puzzle = puzzle;
+    this.grid = new Int8Array(puzzle.width * puzzle.height);
+    this.nodeCap = nodeCap;
   }
 
-  private isForcedFilled(state: LineState, pos: number): boolean {
-    return (state.filled & (1n << BigInt(pos))) !== 0n;
+  rowCells(grid: Int8Array, r: number): Int8Array {
+    const { width } = this.puzzle;
+    const out = new Int8Array(width);
+    for (let c = 0; c < width; c += 1) out[c] = grid[r * width + c];
+    return out;
   }
-  private isForcedEmpty(state: LineState, pos: number): boolean {
-    return (state.empty & (1n << BigInt(pos))) !== 0n;
+
+  colCells(grid: Int8Array, c: number): Int8Array {
+    const { width, height } = this.puzzle;
+    const out = new Int8Array(height);
+    for (let r = 0; r < height; r += 1) out[r] = grid[r * width + c];
+    return out;
   }
-}
 
-function getNodeCap(width: number, height: number): number {
-  const maxDim = Math.max(width, height);
-  if (maxDim <= 25) return 200;
-  if (maxDim <= 30) return 400;
-  if (maxDim <= 50) return 800;
-  return 1500;
-}
-
-function solvePuzzle(puzzle: Puzzle): LineState[] {
-  const { width, height, rows, cols } = puzzle;
-  const lineSolver = new LineSolver();
-
-  const rowStates: LineState[] = Array.from({ length: height }, () => ({ filled: 0n, empty: 0n }));
-  const colStates: LineState[] = Array.from({ length: width }, () => ({ filled: 0n, empty: 0n }));
-
-  let nodesUsed = 0;
-  const nodeCap = getNodeCap(width, height);
-
-  function propagate(): boolean {
-    let changed = false;
-
-    for (let y = 0; y < height; y++) {
-      const result = lineSolver.solve(rows[y]!, width, rowStates[y]!);
-      if ((result.forcedFilled & rowStates[y]!.empty) !== 0n) return false;
-      if ((result.forcedEmpty & rowStates[y]!.filled) !== 0n) return false;
-      if (result.forcedFilled !== 0n || result.forcedEmpty !== 0n) {
-        rowStates[y]!.filled |= result.forcedFilled;
-        rowStates[y]!.empty |= result.forcedEmpty;
-        for (let x = 0; x < width; x++) {
-          const bit = 1n << BigInt(x);
-          if ((result.forcedFilled & bit) !== 0n) {
-            if ((colStates[x]!.empty & (1n << BigInt(y))) !== 0n) return false;
-            if ((colStates[x]!.filled & (1n << BigInt(y))) === 0n) {
-              colStates[x]!.filled |= 1n << BigInt(y); changed = true;
-            }
-          }
-          if ((result.forcedEmpty & bit) !== 0n) {
-            if ((colStates[x]!.filled & (1n << BigInt(y))) !== 0n) return false;
-            if ((colStates[x]!.empty & (1n << BigInt(y))) === 0n) {
-              colStates[x]!.empty |= 1n << BigInt(y); changed = true;
-            }
-          }
-        }
+  applyLine(grid: Int8Array, isRow: boolean, index: number): boolean {
+    const cells = isRow ? this.rowCells(grid, index) : this.colCells(grid, index);
+    const clue = isRow ? this.puzzle.rows[index] : this.puzzle.cols[index];
+    const forcing = forceLine(clue, cells.length, cells);
+    if (!forcing.valid) return false;
+    for (let i = 0; i < cells.length; i += 1) {
+      if (forcing.filled[i] === 1) {
+        if (cells[i] === EMPTY) return false;
+        if (isRow) grid[index * this.puzzle.width + i] = FILLED;
+        else grid[i * this.puzzle.width + index] = FILLED;
+      } else if (forcing.empty[i] === 1) {
+        if (cells[i] === FILLED) return false;
+        if (isRow) grid[index * this.puzzle.width + i] = EMPTY;
+        else grid[i * this.puzzle.width + index] = EMPTY;
       }
-    }
-
-    for (let x = 0; x < width; x++) {
-      const result = lineSolver.solve(cols[x]!, height, colStates[x]!);
-      if ((result.forcedFilled & colStates[x]!.empty) !== 0n) return false;
-      if ((result.forcedEmpty & colStates[x]!.filled) !== 0n) return false;
-      if (result.forcedFilled !== 0n || result.forcedEmpty !== 0n) {
-        colStates[x]!.filled |= result.forcedFilled;
-        colStates[x]!.empty |= result.forcedEmpty;
-        for (let y = 0; y < height; y++) {
-          const bit = 1n << BigInt(y);
-          if ((result.forcedFilled & bit) !== 0n) {
-            if ((rowStates[y]!.empty & (1n << BigInt(x))) !== 0n) return false;
-            if ((rowStates[y]!.filled & (1n << BigInt(x))) === 0n) {
-              rowStates[y]!.filled |= 1n << BigInt(x); changed = true;
-            }
-          }
-          if ((result.forcedEmpty & bit) !== 0n) {
-            if ((rowStates[y]!.filled & (1n << BigInt(x))) !== 0n) return false;
-            if ((rowStates[y]!.empty & (1n << BigInt(x))) === 0n) {
-              rowStates[y]!.empty |= 1n << BigInt(x); changed = true;
-            }
-          }
-        }
-      }
-    }
-
-    return changed;
-  }
-
-  while (propagate()) {}
-
-  function isSolved(): boolean {
-    for (let y = 0; y < height; y++) {
-      if ((rowStates[y]!.filled | rowStates[y]!.empty) !== (1n << BigInt(width)) - 1n) return false;
     }
     return true;
   }
 
-  if (isSolved()) return rowStates;
-
-  function getArrangements(clue: Clue, len: number, state: LineState): bigint[] {
-    const arrangements: bigint[] = [];
-    const n = clue.length;
-
-    function dfs(blockIdx: number, pos: number, current: bigint): void {
-      if (blockIdx === n) {
-        if ((current & state.filled) === state.filled && (current & state.empty) === 0n) {
-          arrangements.push(current);
-        }
-        return;
+  /** Propagation that also reports whether a contradiction happened. */
+  propagateChecked(grid: Int8Array): boolean {
+    const { width, height } = this.puzzle;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (let r = 0; r < height; r += 1) {
+        const snapshot = Uint8Array.from(this.rowCells(grid, r));
+        if (!this.applyLine(grid, true, r)) return false;
+        const after = this.rowCells(grid, r);
+        for (let i = 0; i < snapshot.length; i += 1) if (snapshot[i] !== after[i]) { changed = true; break; }
+        if (changed) break;
       }
-      const blockLen = clue[blockIdx]!;
-      const remBlocks = n - blockIdx - 1;
-      const minRem = clue.slice(blockIdx + 1).reduce((a, b) => a + b, 0) + remBlocks;
-      const maxStart = len - blockLen - minRem;
-      for (let start = pos; start <= maxStart; start++) {
-        let conflict = false;
-        for (let i = 0; i < blockLen; i++) {
-          if ((state.empty & (1n << BigInt(start + i))) !== 0n) { conflict = true; break; }
-        }
-        if (conflict) continue;
-        let skipConflict = false;
-        for (let i = pos; i < start; i++) {
-          if ((state.filled & (1n << BigInt(i))) !== 0n) { skipConflict = true; break; }
-        }
-        if (skipConflict) continue;
-        let newCurrent = current;
-        for (let i = 0; i < blockLen; i++) newCurrent |= 1n << BigInt(start + i);
-        const nextPos = start + blockLen + (blockIdx === n - 1 ? 0 : 1);
-        dfs(blockIdx + 1, nextPos, newCurrent);
-        if (arrangements.length > 50) return; // Limit arrangements
+      if (changed) continue;
+      for (let c = 0; c < width; c += 1) {
+        const snapshot = Uint8Array.from(this.colCells(grid, c));
+        if (!this.applyLine(grid, false, c)) return false;
+        const after = this.colCells(grid, c);
+        for (let i = 0; i < snapshot.length; i += 1) if (snapshot[i] !== after[i]) { changed = true; break; }
+        if (changed) break;
       }
     }
-
-    dfs(0, 0, 0n);
-    return arrangements;
+    return true;
   }
 
-  function search(): LineState[] | null {
-    if (nodesUsed >= nodeCap) return null;
+  isComplete(grid: Int8Array): boolean {
+    for (let i = 0; i < grid.length; i += 1) if (grid[i] === UNKNOWN) return false;
+    return true;
+  }
 
-    let bestLine: { isRow: boolean; index: number; unknown: number; arrangements: bigint[] } | null = null;
-
-    for (let y = 0; y < height; y++) {
-      const known = rowStates[y]!.filled | rowStates[y]!.empty;
-      if (known === (1n << BigInt(width)) - 1n) continue;
-      const arrangements = getArrangements(rows[y]!, width, rowStates[y]!);
-      if (arrangements.length === 0) return null;
-      const unknown = width - countBits(known, width);
-      if (!bestLine || arrangements.length < bestLine.arrangements.length) {
-        bestLine = { isRow: true, index: y, unknown, arrangements };
+  chooseLine(grid: Int8Array): { isRow: boolean; index: number; arrangements: Uint8Array[] } | null {
+    const { width, height, rows, cols } = this.puzzle;
+    let bestCount = 65;
+    let best: { isRow: boolean; index: number; arrangements: Uint8Array[] } | null = null;
+    for (let r = 0; r < height; r += 1) {
+      const cells = this.rowCells(grid, r);
+      const n = countArrangementsFor(rows[r], width, cells);
+      if (n === 0) return null;
+      if (n > 1 && n < bestCount) {
+        bestCount = n;
+        best = { isRow: true, index: r, arrangements: enumerateLine(rows[r], width, cells, 64) };
+        if (n <= 2) break;
       }
     }
-
-    for (let x = 0; x < width; x++) {
-      const known = colStates[x]!.filled | colStates[x]!.empty;
-      if (known === (1n << BigInt(height)) - 1n) continue;
-      const arrangements = getArrangements(cols[x]!, height, colStates[x]!);
-      if (arrangements.length === 0) return null;
-      const unknown = height - countBits(known, height);
-      if (!bestLine || arrangements.length < bestLine.arrangements.length) {
-        bestLine = { isRow: false, index: x, unknown, arrangements };
-      }
-    }
-
-    if (!bestLine) return rowStates;
-
-    for (const arrangement of bestLine.arrangements) {
-      nodesUsed++;
-      if (nodesUsed > nodeCap) return null;
-
-      const savedRowStates = rowStates.map(s => ({ filled: s.filled, empty: s.empty }));
-      const savedColStates = colStates.map(s => ({ filled: s.filled, empty: s.empty }));
-
-      if (bestLine.isRow) {
-        const y = bestLine.index;
-        rowStates[y]!.filled = arrangement;
-        rowStates[y]!.empty = ~arrangement & ((1n << BigInt(width)) - 1n);
-        for (let x = 0; x < width; x++) {
-          const bit = 1n << BigInt(x);
-          if ((arrangement & bit) !== 0n) colStates[x]!.filled |= 1n << BigInt(y);
-          else colStates[x]!.empty |= 1n << BigInt(y);
+    if (bestCount > 2) {
+      for (let c = 0; c < width; c += 1) {
+        const cells = this.colCells(grid, c);
+        const n = countArrangementsFor(cols[c], height, cells);
+        if (n === 0) return null;
+        if (n > 1 && n < bestCount) {
+          bestCount = n;
+          best = { isRow: false, index: c, arrangements: enumerateLine(cols[c], height, cells, 64) };
+          if (n <= 2) break;
         }
+      }
+    }
+    return best;
+  }
+
+  search(grid: Int8Array): Int8Array | null {
+    this.nodes += 1;
+    if (this.nodes > this.nodeCap) return null;
+    if (!this.propagateChecked(grid)) return null;
+    if (this.isComplete(grid)) return this.verify(grid) ? grid : null;
+    const choice = this.chooseLine(grid);
+    if (choice === null || choice.arrangements.length === 0) return null;
+    for (const arrangement of choice.arrangements) {
+      const next = Int8Array.from(grid);
+      if (choice.isRow) {
+        for (let c = 0; c < this.puzzle.width; c += 1) next[choice.index * this.puzzle.width + c] = arrangement[c] === 1 ? FILLED : EMPTY;
       } else {
-        const x = bestLine.index;
-        colStates[x]!.filled = arrangement;
-        colStates[x]!.empty = ~arrangement & ((1n << BigInt(height)) - 1n);
-        for (let y = 0; y < height; y++) {
-          const bit = 1n << BigInt(y);
-          if ((arrangement & bit) !== 0n) rowStates[y]!.filled |= 1n << BigInt(x);
-          else rowStates[y]!.empty |= 1n << BigInt(x);
-        }
+        for (let r = 0; r < this.puzzle.height; r += 1) next[r * this.puzzle.width + choice.index] = arrangement[r] === 1 ? FILLED : EMPTY;
       }
-
-      let ok = true;
-      while (ok && propagate()) {}
-
-      if (ok) {
-        const result = search();
-        if (result) return result;
-      }
-
-      for (let y = 0; y < height; y++) {
-        rowStates[y]!.filled = savedRowStates[y]!.filled;
-        rowStates[y]!.empty = savedRowStates[y]!.empty;
-      }
-      for (let x = 0; x < width; x++) {
-        colStates[x]!.filled = savedColStates[x]!.filled;
-        colStates[x]!.empty = savedColStates[x]!.empty;
-      }
+      const solved = this.search(next);
+      if (solved !== null) return solved;
     }
-
     return null;
   }
 
-  const result = search();
-  return result ?? rowStates;
-}
-
-function countBits(mask: bigint, len: number): number {
-  let count = 0;
-  for (let i = 0; i < len; i++) if ((mask >> BigInt(i)) & 1n) count++;
-  return count;
-}
-
-function writeSolution(rowStates: LineState[], width: number, height: number, outputPath: string): void {
-  const lines: string[] = [];
-  for (let y = 0; y < height; y++) {
-    let line = '';
-    const filled = rowStates[y]!.filled;
-    for (let x = 0; x < width; x++) line += ((filled >> BigInt(x)) & 1n) ? '#' : '.';
-    lines.push(line);
+  verify(grid: Int8Array): boolean {
+    const { width, height, rows, cols } = this.puzzle;
+    const runsOf = (values: boolean[]): string => {
+      const runs: number[] = [];
+      let run = 0;
+      for (const v of values) {
+        if (v) run += 1;
+        else if (run > 0) { runs.push(run); run = 0; }
+      }
+      if (run > 0) runs.push(run);
+      return runs.length === 0 ? '0' : runs.join(' ');
+    };
+    for (let r = 0; r < height; r += 1) {
+      const values: boolean[] = [];
+      for (let c = 0; c < width; c += 1) values.push(grid[r * width + c] === FILLED);
+      const want = rows[r].length === 0 ? '0' : rows[r].join(' ');
+      if (runsOf(values) !== want) return false;
+    }
+    for (let c = 0; c < width; c += 1) {
+      const values: boolean[] = [];
+      for (let r = 0; r < height; r += 1) values.push(grid[r * width + c] === FILLED);
+      const want = cols[c].length === 0 ? '0' : cols[c].join(' ');
+      if (runsOf(values) !== want) return false;
+    }
+    return true;
   }
-  writeFileSync(outputPath, lines.join('\n') + '\n');
+
+  solve(): Int8Array | null {
+    return this.search(this.grid);
+  }
 }
 
-for (const id of readdirSync(I).sort()) {
-  const text = readFileSync(join(I, id, 'puzzle.txt'), 'utf8');
-  const puzzle = readPuzzle(text);
-  const rowStates = solvePuzzle(puzzle);
-  mkdirSync(join(O, id), { recursive: true });
-  writeSolution(rowStates, puzzle.width, puzzle.height, join(O, id, 'solution.txt'));
+function countArrangementsFor(clue: Clue, n: number, cells: Int8Array): number {
+  const ctx = buildContext(clue, n, cells);
+  if (ctx.can[0] !== 1) return 0;
+  return countArrangements(ctx, clue);
 }
+
+function nodeCap(width: number, height: number): number {
+  const side = Math.max(width, height);
+  if (side <= 25) return 200;
+  if (side <= 32) return 400;
+  if (side <= 52) return 800;
+  return 1200;
+}
+
+function render(grid: Int8Array, width: number, height: number): string {
+  const out: string[] = [];
+  for (let r = 0; r < height; r += 1) {
+    let line = '';
+    for (let c = 0; c < width; c += 1) line += grid[r * width + c] === FILLED ? '#' : '.';
+    out.push(line);
+  }
+  return out.join('\n') + '\n';
+}
+
+const ids = readdirSync(INPUT).filter((id) => /^i\d+$/.test(id)).sort();
+for (const id of ids) {
+  const puzzle = parsePuzzle(readFileSync(join(INPUT, id, 'puzzle.txt'), 'utf8'));
+  const solver = new Solver(puzzle, nodeCap(puzzle.width, puzzle.height));
+  const solved = solver.solve();
+  const grid = solved ?? solver.grid;
+  mkdirSync(join(OUTPUT, id), { recursive: true });
+  writeFileSync(join(OUTPUT, id, 'solution.txt'), render(grid, puzzle.width, puzzle.height));
+}
+
+export { forceLine, parsePuzzle, Solver };

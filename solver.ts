@@ -243,7 +243,7 @@ export function nodeCap(width: number, height: number): number {
   // practice set of ten instances finishes in about twenty seconds.
   const side = Math.max(width, height);
   if (side <= 32) return 400;
-  return 30;
+  return 6;
 }
 
 export function render(grid: Int8Array, width: number, height: number): string {

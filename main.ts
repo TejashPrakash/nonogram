@@ -153,7 +153,7 @@ function forceLine(clue: Clue, n: number, cells: Int8Array): Forcing {
 /** Number of complete arrangements, capped at 3 so the search only asks "one, two, or more". */
 function countArrangements(ctx: LineContext, clue: Clue): number {
   const { n, m, stride, can, cells } = ctx;
-  const cap = 64;
+  const cap = 3;
   const count = new Uint8Array((m + 1) * stride);
   for (let p = 0; p <= n; p += 1) count[m * stride + p] = can[m * stride + p] === 1 ? 1 : 0;
   for (let k = m - 1; k >= 0; k -= 1) {
@@ -279,7 +279,7 @@ class Solver {
 
   chooseLine(grid: Int8Array): { isRow: boolean; index: number; arrangements: Uint8Array[] } | null {
     const { width, height, rows, cols } = this.puzzle;
-    let bestCount = 65;
+    let bestCount = 4;
     let best: { isRow: boolean; index: number; arrangements: Uint8Array[] } | null = null;
     for (let r = 0; r < height; r += 1) {
       const cells = this.rowCells(grid, r);
@@ -287,7 +287,7 @@ class Solver {
       if (n === 0) return null;
       if (n > 1 && n < bestCount) {
         bestCount = n;
-        best = { isRow: true, index: r, arrangements: enumerateLine(rows[r], width, cells, 64) };
+        best = { isRow: true, index: r, arrangements: enumerateLine(rows[r], width, cells, 2) };
         if (n <= 2) break;
       }
     }
@@ -298,7 +298,7 @@ class Solver {
         if (n === 0) return null;
         if (n > 1 && n < bestCount) {
           bestCount = n;
-          best = { isRow: false, index: c, arrangements: enumerateLine(cols[c], height, cells, 64) };
+          best = { isRow: false, index: c, arrangements: enumerateLine(cols[c], height, cells, 2) };
           if (n <= 2) break;
         }
       }
